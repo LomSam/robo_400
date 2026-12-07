@@ -17,6 +17,13 @@ the robot was spawned).
 Two path-following solutions are implemented:
   1. waypoint : drive to a list of points one after another (P controller)
   2. pursuit  : pure pursuit on a densified path (smooth, no stopping at corners)
+
+Task 3 additions:
+  * Status messages through the ROS 2 logger (go to /rosout, visible in rqt_console)
+  * Evaluation topics (std_msgs/Float64), published at 20 Hz while a goal is active:
+      /eval/distance_error     distance to the goal point            [m]   (goto / pose)
+      /eval/yaw_error          final heading error                   [rad] (pose)
+      /eval/cross_track_error  distance to the ideal path            [m]   (circle / square)
 """
 import math
 import sys
@@ -28,6 +35,7 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.utilities import remove_ros_args
+from std_msgs.msg import Float64
 
 HELP = """Commands:
   position               print the robots current pose
@@ -59,6 +67,15 @@ def densify(points, spacing=0.05):
             out.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
     return out
 
+def cross_track(ref, x, y):
+    """Smallest distance from (x, y) to the polyline `ref` (point-to-segment distance)."""
+    best = float('inf')
+    for (x0, y0), (x1, y1) in zip(ref[:-1], ref[1:]):
+        dx, dy = x1 - x0, y1 - y0
+        seg2 = dx * dx + dy * dy
+        t = 0.0 if seg2 == 0 else clip(((x - x0) * dx + (y - y0) * dy) / seg2, 0.0, 1.0)
+        best = min(best, math.hypot(x - (x0 + t * dx), y - (y0 + t * dy)))
+    return best
 
 class GoToGoal(Node):
     def __init__(self):
@@ -67,6 +84,11 @@ class GoToGoal(Node):
         self.create_subscription(Odometry, '/odom', self.odom_cb,
                                  qos_profile_sensor_data)
         self.create_timer(0.05, self.control_loop)  # 20 Hz
+
+        # Evaluation topics (for rqp_plot / rosbag)
+        self.pub_dist = self.create_publisher(Float64, '/eval/distance_error', 10)
+        self.pub_yaw = self.create_publisher(Float64, '/eval/yaw_error', 10)
+        self.pub_ct = self.create_publisher(Float64, '/eval/cross_track_error', 10)
 
         # Controller parameters (Limits: 0.26 m/s, 1.82 rad/s)
         self.k_lin, self.k_ang = 1.0, 2.0   # Proportional gains
@@ -82,6 +104,9 @@ class GoToGoal(Node):
         self.theta_goal = None  # Target heading
         self.path, self.pidx = [], 0    # Pursuit path and progress index
 
+        # Evaluation reference
+        self.goal_xy = None     # Final goal point (goto/pose), None for paths
+        self.ref = None         # Ideal path as a dense polyline (circle/square), None otherwise
     # ---------------------------------------------------------------- state
     def odom_cb(self, msg):
         q = msg.pose.pose.orientation   # Orientation is given in quaternions by odometry topic
@@ -93,47 +118,72 @@ class GoToGoal(Node):
     # ------------------------------------------------------------- commands
     def handle_command(self, tokens):
         """Parse one command (from the command line or the prompt)."""
+        log = self.get_logger()
         try:
             cmd = tokens[0].lower()
             if cmd == 'position':
                 x = round(self.pose[0], 2)
                 y = round(self.pose[1], 2)
                 yaw = round(self.pose[2], 2)
-                return f'Current position x:{x} y:{y} yaw{yaw}'
+                return f'Current position x:{x} y:{y} yaw:{yaw}'
             if cmd == 'goto':
-                self.set_waypoints([(float(tokens[1]), float(tokens[2]))])
+                x, y = float(tokens[1]), float(tokens[2])
+                self.set_waypoints([(x, y)])
+                log.info(f'New goal received: point x={x} y={y}')
                 return 'Going to point'
             if cmd == 'pose':
-                self.set_waypoints([(float(tokens[1]), float(tokens[2]))],
-                                   theta=float(tokens[3]))
+                x, y, th = float(tokens[1]), float(tokens[2]), float(tokens[3])
+                self.set_waypoints([(x, y)], theta=th)
+                log.info(f'New goal received: pose x={x} y={y} theta={th}')
                 return 'Going to pose'
             if cmd in ('circle', 'square'):
                 size = float(tokens[1])
                 how = tokens[2].lower() if len(tokens) > 2 else 'pursuit'
-                pts = self.circle(size) if cmd == 'circle' else self.square(size)
-                if how == 'waypoint':
-                    self.set_waypoints(pts)
+                if how not in ('waypoint', 'pursuit'):
+                    log.warning(f'Unknown path mode "{how}", expected waypoint or pursuit')
+                    return 'Unknown mode.\n' + HELP
+                if cmd == 'circle':
+                    pts = self.circle(size)
+                    ref = self.circle(size, n=360)          # true circle for evaluation
                 else:
-                    self.set_pursuit(pts)
+                    pts = self.square(size)
+                    ref = densify([self.pose[:2]] + pts, 0.02)  # true square outline
+                if how == 'waypoint':
+                    self.set_waypoints(pts, ref=ref)
+                else:
+                    self.set_pursuit(pts, ref=ref)
+                log.info(f'New goal received: {cmd} size={size:.2f} method={how}')
                 return f'Following {cmd} ({how})'
             if cmd == 'stop':
                 with self.lock:
                     self.mode = None
                 self.pub.publish(Twist())
+                log.info('Stop command received, robot stopped')
                 return 'Stopped'
+            log.warning(f'Unknown command "{cmd}"')
             return HELP
         except (ValueError, IndexError):
+            log.warning(f'Bad arguments in command: {" ".join(tokens)}')
             return 'Bad arguments.\n' + HELP
 
-    def set_waypoints(self, pts, theta=None):
+    def set_waypoints(self, pts, theta=None, ref=None):
         with self.lock:
+            if self.mode is not None:
+                self.get_logger().info('Active goal replaced by new goal')
             self.targets, self.idx = pts, 0
             self.theta_goal = theta
+            self.goal_xy = pts[-1] if ref is None else None    # distance to goal is only meaningful for point goals
+            self.ref = ref
             self.mode = 'waypoints'
 
-    def set_pursuit(self, pts):
+    def set_pursuit(self, pts, ref=None):
         with self.lock:
+            if self.mode is not None:
+                self.get_logger().info('Active goal replaced by new goal')
             self.path, self.pidx = densify(pts), 0
+            self.theta_goal = None
+            self.goal_xy = None
+            self.ref = ref
             self.mode = 'pursuit'
 
     # ------------------------------------------------------- path generators
@@ -156,11 +206,24 @@ class GoToGoal(Node):
         p3 = (p2[0] - s * ux, p2[1] - s * uy)   # third corner
         return [p1, p2, p3, (x0, y0)]           # fourth corner is the robot starting position
 
+    # ----------------------------------------------------------- evaluation
+    def publish_errors(self):
+        """Publish the errors used to evaluate the controller (called every control tick)."""
+        x, y, yaw = self.pose
+        if self.goal_xy is not None:
+            self.pub_dist.publish(Float64(data=math.hypot(self.goal_xy[0] - x,
+                                                          self.goal_xy[1] - y)))
+        if self.theta_goal is not None:
+            self.pub_yaw.publish(Float64(data=wrap(self.theta_goal - yaw)))
+        if self.ref is not None:
+            self.pub_ct.publish(Float64(data=cross_track(self.ref, x, y)))
+
     # --------------------------------------------------------- control loop
     def control_loop(self):
         with self.lock:
             if self.pose is None or self.mode is None:      # Control loop runs only if there is odometry data and an active goal
                 return
+            self.publish_errors()
             cmd = Twist()
             if self.mode == 'waypoints':
                 done = self.step_waypoints(cmd)
@@ -171,7 +234,9 @@ class GoToGoal(Node):
             if done:
                 self.mode = None
                 cmd = Twist()  # all zeros = stop
-                self.get_logger().info('Goal reached')
+                x, y, yaw = self.pose
+                self.get_logger().info(
+                    f'Goal reached, final pose x={x:.2f} y={y:.2f} yaw={yaw:.2f}')
             self.pub.publish(cmd)
 
     def step_waypoints(self, cmd):
@@ -180,16 +245,20 @@ class GoToGoal(Node):
         tx, ty = self.targets[self.idx]
         last = self.idx == len(self.targets) - 1
         dist = math.hypot(tx - x, ty - y)           # Computes distance to target
-
+ 
         if dist < (self.tol_final if last else self.tol_via):       # A looser tolerance can be used for intermediate waypoints
             if not last:
+                self.get_logger().info(
+                    f'Waypoint {self.idx + 1}/{len(self.targets)} reached')
                 self.idx += 1       # pass through intermediate points without stopping
                 return False
             if self.theta_goal is not None:
+                self.get_logger().info(
+                    f'Position reached, aligning heading to {self.theta_goal:.2f} rad')
                 self.mode = 'align'  # position reached, now fix the heading
                 return False
             return True
-
+        
         err = wrap(math.atan2(ty - y, tx - x) - yaw)
         # Drive slower when not pointing at the goal; rotate in place if > 90 deg off.
         cmd.linear.x = clip(self.k_lin * dist, 0.0, self.v_max) * max(0.0, math.cos(err))
@@ -251,6 +320,8 @@ def input_loop(node):
         if not tokens:
             continue
         if tokens[0].lower() in ('quit', 'exit'):
+            node.handle_command(['stop'])   # stop the robot first, rclpy.ok() is False after shutdown
+            node.get_logger().info('Shutting down')
             rclpy.shutdown()
             break
         print(node.handle_command(tokens))
@@ -263,6 +334,7 @@ def main(args=None):
         # Wait for the first odometry message so the pose is known.
         while rclpy.ok() and node.pose is None:
             rclpy.spin_once(node, timeout_sec=0.1)
+        node.get_logger().info('Odometry received, ready for goals')
 
         cli = remove_ros_args(sys.argv)[1:]
         if cli:
